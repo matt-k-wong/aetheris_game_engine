@@ -51,13 +51,7 @@ jobs:
       continue-on-error: true
 
     - name: Build Core Framework
-      run: cargo build -p aetheris --release --all-features
-
-    - name: Build Doom Executable
-      run: cargo build -p aetheris_doom --release --all-features
+      run: cargo build --release --all-features
 
     - name: Run Core Tests
-      run: cargo test -p aetheris --all-features
-
-    - name: Run Doom Tests
-      run: cargo test -p aetheris_doom --all-features
+      run: cargo test --all-features
