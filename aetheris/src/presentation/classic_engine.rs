@@ -85,6 +85,65 @@ struct RenderContext<'a> {
     gamma: f32,
 }
 
+// --- Camera model -----------------------------------------------------------
+//
+// Walls, sprites, and flats must all agree on one pinhole camera: eye at
+// `eye_z`, vertical focal length of `screen_h` pixels, horizontal focal
+// length derived from the FOV. Flats *invert* this projection (screen row ->
+// world depth), so any drift between these helpers shows up as floors
+// sliding against walls while the player moves. All projection math below
+// must go through these helpers; see the projection_tests module.
+
+/// Eye height above the floor, in map units.
+const VIEW_HEIGHT: f32 = 28.0;
+
+/// Cap on projection scale so geometry hugging the near plane cannot produce
+/// unbounded screen spans.
+const MAX_PROJ_SCALE: f32 = 2000.0;
+
+/// Depth beyond which nothing is drawn or occludes.
+const FAR_CLIP: f32 = 4000.0;
+
+/// Baseline gamma applied to sector light levels.
+const GAMMA: f32 = 1.2;
+
+/// Vertical focal length in pixels for a screen `screen_h` pixels tall.
+fn vertical_focal(screen_h: f32) -> f32 {
+    screen_h
+}
+
+/// Screen pixels per world unit for geometry at perpendicular depth `dist`.
+fn proj_scale(screen_h: f32, dist: f32) -> f32 {
+    (vertical_focal(screen_h) / dist).min(MAX_PROJ_SCALE)
+}
+
+/// Inverse of the row projection: perpendicular depth of a flat lying
+/// `height_diff` above/below the eye, seen `row_offset` rows from the screen
+/// center.
+fn flat_depth(screen_h: f32, height_diff: f32, row_offset: f32) -> f32 {
+    height_diff * vertical_focal(screen_h) / row_offset
+}
+
+/// Horizontal focal length in pixels for the given screen width and FOV.
+fn horizontal_focal(screen_w: f32, fov: f32) -> f32 {
+    screen_w / (2.0 * (fov * 0.5).tan())
+}
+
+/// Angle between the view axis and the ray through screen column `x`.
+fn column_angle(screen_w: f32, fov: f32, x: f32) -> f32 {
+    ((x - screen_w * 0.5) / horizontal_focal(screen_w, fov)).atan()
+}
+
+/// Colormap slice for a surface with `light` level at perpendicular depth
+/// `depth`. Shared by walls, flats, and sprites so lighting stays continuous
+/// across the seams between them.
+fn light_colormap<'w>(world: &'w WorldState, light: f32, gamma: f32, depth: f32) -> &'w [u8] {
+    let level = ((((1.0 - (light * gamma).min(1.0)) * 31.0) as usize).min(31)
+        + (depth as usize / 64))
+        .min(31);
+    &world.colormap[level * 256..]
+}
+
 impl ClassicSoftwareEngine {
     pub fn new(window: &Window, width: u32, height: u32) -> anyhow::Result<Self> {
         let surface_texture = SurfaceTexture::new(width, height, window);
@@ -117,7 +176,7 @@ impl ClassicSoftwareEngine {
             return;
         };
         let center = ctx.height as f32 / 2.0;
-        let scale = (ctx.height as f32 / dist).min(2000.0);
+        let scale = proj_scale(ctx.height as f32, dist);
         let wall_top_y = (center - (high - ctx.eye_z) * scale) as i32;
         let wall_bot_y = (center - (low - ctx.eye_z) * scale) as i32;
 
@@ -130,12 +189,7 @@ impl ClassicSoftwareEngine {
 
         let tx = (u as i32).rem_euclid(tex.width as i32) as u32;
         let palette = &ctx.world.palettes[ctx.world.current_palette_idx];
-        let cmap = &ctx.world.colormap[((((1.0 - (light * ctx.gamma).min(1.0)) * 31.0)
-            as usize)
-            .min(31)
-            + (dist as usize / 64))
-            .min(31)
-            * 256..];
+        let cmap = light_colormap(ctx.world, light, ctx.gamma, dist);
 
         for y in draw_start..draw_end {
             let world_y_dist = (y - wall_top_y) as f32 / scale;
@@ -203,8 +257,8 @@ impl ClassicSoftwareEngine {
             if div <= 0.0 {
                 continue;
             }
-            let z = (height_diff * ctx.height as f32 * 0.5) / div;
-            if z <= 0.0 || z > 4000.0 {
+            let z = flat_depth(ctx.height as f32, height_diff, div);
+            if z <= 0.0 || z > FAR_CLIP {
                 continue;
             }
             let d = z / cos_offset;
@@ -215,16 +269,12 @@ impl ClassicSoftwareEngine {
                 * 4;
             let mut p_idx = -1i16;
             if let Some(t) = tex {
-                let tx = (p_x as i32).rem_euclid(t.width as i32) as u32;
-                let ty = (p_y as i32).rem_euclid(t.height as i32) as u32;
+                let tx = (p_x.floor() as i32).rem_euclid(t.width as i32) as u32;
+                let ty = (p_y.floor() as i32).rem_euclid(t.height as i32) as u32;
                 p_idx = t.pixels_indexed[(ty * t.width + tx) as usize];
             }
             if p_idx != -1 {
-                let cmap = &ctx.world.colormap[((((1.0 - (sector.light_level * ctx.gamma).min(1.0))
-                    * 31.0) as usize)
-                    .min(31)
-                    + (d as usize / 64))
-                    .min(31) * 256..];
+                let cmap = light_colormap(ctx.world, sector.light_level, ctx.gamma, z);
                 let poff = cmap[p_idx as usize] as usize * 3;
                 ctx.frame[off..off + 3].copy_from_slice(
                     &ctx.world.palettes[ctx.world.current_palette_idx][poff..poff + 3],
@@ -371,10 +421,9 @@ impl ClassicSoftwareEngine {
             u2 = u2 + intersect_scale * (u1 - u2);
         }
 
-        let sx1 =
-            ctx.width as f32 / 2.0 + (x1 * ctx.width as f32 * 0.5) / (z1 * (ctx.fov * 0.5).tan());
-        let sx2 =
-            ctx.width as f32 / 2.0 + (x2 * ctx.width as f32 * 0.5) / (z2 * (ctx.fov * 0.5).tan());
+        let h_focal = horizontal_focal(ctx.width as f32, ctx.fov);
+        let sx1 = ctx.width as f32 / 2.0 + x1 * h_focal / z1;
+        let sx2 = ctx.width as f32 / 2.0 + x2 * h_focal / z2;
 
         (
             sx1.round() as i32,
@@ -428,10 +477,8 @@ impl ClassicSoftwareEngine {
 
             let d = d.max(0.001);
             // DO NOT write to 1D depth_buffer here! Portals have vertical gaps and should not horizontally occlude an entire sprite column!
-            let scale = (ctx.height as f32 / d).min(2000.0);
-            let angle_offset = ((x as f32 - ctx.width as f32 * 0.5)
-                / (ctx.width as f32 / (2.0 * (ctx.fov * 0.5).tan())))
-            .atan();
+            let scale = proj_scale(ctx.height as f32, d);
+            let angle_offset = column_angle(ctx.width as f32, ctx.fov, x as f32);
             let ray_dir = Vec2::new(
                 (ctx.world.player.angle - angle_offset).cos(),
                 (ctx.world.player.angle - angle_offset).sin(),
@@ -545,10 +592,8 @@ impl ClassicSoftwareEngine {
 
             let d = d.max(0.001);
             ctx.depth_buffer[x as usize] = d;
-            let scale = (ctx.height as f32 / d).min(2000.0);
-            let angle_offset = ((x as f32 - ctx.width as f32 * 0.5)
-                / (ctx.width as f32 / (2.0 * (ctx.fov * 0.5).tan())))
-            .atan();
+            let scale = proj_scale(ctx.height as f32, d);
+            let angle_offset = column_angle(ctx.width as f32, ctx.fov, x as f32);
             let ray_dir = Vec2::new(
                 (ctx.world.player.angle - angle_offset).cos(),
                 (ctx.world.player.angle - angle_offset).sin(),
@@ -634,9 +679,9 @@ impl ClassicSoftwareEngine {
             };
             let (tx, sc) = (
                 dx * p_angle.sin() - dy * p_angle.cos(),
-                (ctx.height as f32 / dist).min(2000.0),
+                proj_scale(ctx.height as f32, dist),
             );
-            let scale_x = (ctx.width as f32 / 2.0) / (ctx.fov / 2.0).tan();
+            let scale_x = horizontal_focal(ctx.width as f32, ctx.fov);
             let screen_x = (ctx.width as f32 / 2.0) + (tx / dist) * scale_x;
 
             // Sprite offset math using DOOM patch properties
@@ -656,12 +701,7 @@ impl ClassicSoftwareEngine {
                 .find_sector_at(thing.position())
                 .map(|s| ctx.world.sectors[s].light_level)
                 .unwrap_or(1.0);
-            let cmap = &ctx.world.colormap[((((1.0 - (s_light * ctx.gamma).min(1.0)) * 31.0)
-                as usize)
-                .min(31)
-                + (dist as usize / 64))
-                .min(31)
-                * 256..];
+            let cmap = light_colormap(ctx.world, s_light, ctx.gamma, dist);
             for sx in dxs..dxe {
                 if sx < 0 || sx >= ctx.width as i32 || dist >= ctx.depth_buffer[sx as usize] {
                     continue;
@@ -1041,7 +1081,7 @@ impl VisualBridge for ClassicSoftwareEngine {
             return Ok(());
         }
         frame.fill(0);
-        let eye_z = player.z() + 28.0; // Assume player view height
+        let eye_z = player.z() + VIEW_HEIGHT;
         let mut ctx = RenderContext {
             width: w,
             height: h,
@@ -1051,13 +1091,13 @@ impl VisualBridge for ClassicSoftwareEngine {
             frame,
             upper_clip: vec![0; w as usize],
             lower_clip: vec![h as i32; w as usize],
-            depth_buffer: vec![4000.0; w as usize],
-            depth_buffer_2d: vec![4000.0; (w * h) as usize],
+            depth_buffer: vec![FAR_CLIP; w as usize],
+            depth_buffer_2d: vec![FAR_CLIP; (w * h) as usize],
             rem: w,
             eye_z,
             fov: player.fov(),
             world,
-            gamma: 1.2,
+            gamma: GAMMA,
         };
         if !world.nodes.is_empty() {
             Self::render_bsp_node(&mut ctx, (world.nodes.len() - 1) as u16);
@@ -1626,5 +1666,53 @@ impl VisualBridge for ClassicSoftwareEngine {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    const H: f32 = 480.0;
+    const W: f32 = 640.0;
+    const FOV: f32 = 1.2566371; // ~72 degrees, deliberately not 90
+
+    /// The flat caster must invert the wall projection exactly: a floor
+    /// `height_diff` below the eye at perpendicular depth `d` projects to
+    /// some screen row; reconstructing depth from that row must return `d`.
+    /// If these drift apart, floors slide against walls while the player
+    /// moves (they swim at the ratio of the two focal lengths).
+    #[test]
+    fn flat_depth_inverts_wall_row_projection() {
+        for d in [1.0f32, 8.0, 63.9, 64.0, 250.0, 3999.0] {
+            for height_diff in [1.0f32, VIEW_HEIGHT, 96.0, 400.0] {
+                let row_offset = height_diff * (vertical_focal(H) / d);
+                let z = flat_depth(H, height_diff, row_offset);
+                assert!(
+                    (z - d).abs() < 1e-3 * d,
+                    "depth {d} reconstructed as {z} (height_diff {height_diff})"
+                );
+            }
+        }
+    }
+
+    /// Walls and sprites must share one projection scale; a mismatch makes
+    /// sprites grow or shrink relative to the geometry they stand on.
+    #[test]
+    fn proj_scale_is_focal_over_depth_until_clamped() {
+        assert_eq!(proj_scale(H, 2.0), vertical_focal(H) / 2.0);
+        assert_eq!(proj_scale(H, 1e-4), MAX_PROJ_SCALE);
+    }
+
+    /// Column -> angle must invert the horizontal projection used for wall
+    /// endpoints, or the per-column rays used to sample flats point at
+    /// different world positions than the walls drawn in those columns.
+    #[test]
+    fn column_angle_inverts_horizontal_projection() {
+        for x in [0.0f32, 100.0, W * 0.5, 500.0, W] {
+            let theta = column_angle(W, FOV, x);
+            let sx = W * 0.5 + theta.tan() * horizontal_focal(W, FOV);
+            assert!((sx - x).abs() < 1e-2, "column {x} round-tripped to {sx}");
+        }
     }
 }
