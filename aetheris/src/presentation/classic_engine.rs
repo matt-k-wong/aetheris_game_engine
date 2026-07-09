@@ -1107,7 +1107,7 @@ impl VisualBridge for ClassicSoftwareEngine {
         let (w, h) = (self.width, self.height);
 
         let frame = self.pixels.frame_mut();
-        if world.is_intermission {
+        if world.is_intermission || world.is_title {
             frame.fill(0);
             return Ok(());
         }
@@ -1140,6 +1140,23 @@ impl VisualBridge for ClassicSoftwareEngine {
     fn render_hud(&mut self, world: &WorldState) -> anyhow::Result<()> {
         let frame = self.pixels.frame_mut();
         let (w, h) = (self.width as usize, self.height as usize);
+        if world.is_title {
+            // Classic boot screen: TITLEPIC stretched fullscreen as the menu backdrop.
+            if let Some(tex) = world.textures.get("TITLEPIC") {
+                for y in 0..h {
+                    for x in 0..w {
+                        let (tx, ty) =
+                            ((x * tex.width as usize) / w, (y * tex.height as usize) / h);
+                        let (to, fo) = ((ty * tex.width as usize + tx) * 4, (y * w + x) * 4);
+                        if fo + 4 <= frame.len() && to + 4 <= tex.pixels.len() {
+                            frame[fo..fo + 4].copy_from_slice(&tex.pixels[to..to + 4]);
+                        }
+                    }
+                }
+            } else {
+                frame.fill(0);
+            }
+        }
         let sc = w as f32 / 320.0;
         if world.is_intermission {
             if let Some(map_tex) = world.textures.get("WIMAP0") {
@@ -1344,6 +1361,10 @@ impl VisualBridge for ClassicSoftwareEngine {
             for pixel in frame.chunks_exact_mut(4) {
                 pixel[0] = (pixel[0] as u16 + 120).min(255) as u8;
             }
+        }
+        if world.is_title {
+            // Title screen shows only the backdrop + menu, never the status bar.
+            return Ok(());
         }
         if let Some(tex) = world.textures.get("STBAR") {
             let hud_h = (tex.height as f32 * sc) as usize;

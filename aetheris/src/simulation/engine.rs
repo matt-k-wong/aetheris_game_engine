@@ -787,6 +787,9 @@ pub struct WorldState {
     pub thinkers: Vec<Box<dyn Thinker + Send + Sync>>,
     pub is_win: bool,
     pub is_intermission: bool,
+    /// Boot/title-screen mode: scene is skipped, TITLEPIC + menu render instead.
+    #[serde(default)]
+    pub is_title: bool,
     pub intermission_tic: u32,
     pub is_paused: bool,
     pub is_automap: bool,
@@ -827,6 +830,7 @@ impl WorldState {
             thinkers: Vec::new(),
             is_win: false,
             is_intermission: false,
+            is_title: false,
             intermission_tic: 0,
             is_paused: false,
             is_automap: false,
