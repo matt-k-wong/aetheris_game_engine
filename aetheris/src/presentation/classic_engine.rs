@@ -785,7 +785,38 @@ impl ClassicSoftwareEngine {
                 crate::simulation::WeaponState::Firing(_) => "CHGFB0",
                 _ => "CHGGA0",
             },
-            _ => "PISGA0",
+            crate::simulation::WeaponType::Fist => match world.player.weapon_state {
+                crate::simulation::WeaponState::Firing(f) if f > 2 => "PUNGB0",
+                crate::simulation::WeaponState::Firing(_) => "PUNGC0",
+                _ => "PUNGA0",
+            },
+            crate::simulation::WeaponType::RocketLauncher => match world.player.weapon_state {
+                crate::simulation::WeaponState::Firing(f) if f > 4 => "MISFA0",
+                crate::simulation::WeaponState::Firing(_) => "MISGB0",
+                _ => "MISGA0",
+            },
+            crate::simulation::WeaponType::PlasmaRifle => match world.player.weapon_state {
+                crate::simulation::WeaponState::Firing(_) => "PLSFA0",
+                _ => "PLSGA0",
+            },
+            crate::simulation::WeaponType::BFG9000 => match world.player.weapon_state {
+                crate::simulation::WeaponState::Firing(f) if f > 6 => "BFGFA0",
+                crate::simulation::WeaponState::Firing(_) => "BFGFB0",
+                _ => "BFGGA0",
+            },
+            // Chainsaw idles by alternating C/D frames like the original;
+            // the attack swing alternates A/B off the firing counter.
+            crate::simulation::WeaponType::Chainsaw => match world.player.weapon_state {
+                crate::simulation::WeaponState::Firing(f) if f % 2 == 0 => "SAWGA0",
+                crate::simulation::WeaponState::Firing(_) => "SAWGB0",
+                _ => {
+                    if (world.frame_count / 4) % 2 == 0 {
+                        "SAWGC0"
+                    } else {
+                        "SAWGD0"
+                    }
+                }
+            },
         };
         if let Some(tex) = world.textures.get(wn) {
             let (tw, th) = (
